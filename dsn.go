@@ -72,6 +72,7 @@ type Config struct {
 	InterpolateParams        bool // Interpolate placeholders into query string
 	MultiStatements          bool // Allow multiple statements in one query
 	ParseTime                bool // Parse time values to time.Time
+	RequirePQTLS             bool // Refuse to connect unless TLS negotiates a post-quantum key exchange
 
 	// unexported fields. new options should be come here.
 	// boolean first. alphabetical order.
@@ -100,6 +101,7 @@ func NewConfig() *Config {
 		Logger:               defaultLogger,
 		AllowNativePasswords: true,
 		CheckConnLiveness:    true,
+		RequirePQTLS:         defaultRequirePQTLS,
 	}
 	return cfg
 }
@@ -290,6 +292,10 @@ func (cfg *Config) normalize() error {
 		}
 	}
 
+	if err := cfg.checkPQTLS(); err != nil {
+		return err
+	}
+
 	if cfg.TLS != nil && cfg.TLS.ServerName == "" && !cfg.TLS.InsecureSkipVerify {
 		host, _, err := net.SplitHostPort(cfg.Addr)
 		if err == nil {
@@ -440,6 +446,11 @@ func (cfg *Config) FormatDSN() string {
 
 	if cfg.ReadTimeout > 0 {
 		writeDSNParam(&buf, &hasParam, "readTimeout", cfg.ReadTimeout.String())
+	}
+
+	//lint:ignore S1002 compared to the constant so flipping the default needs no change here
+	if cfg.RequirePQTLS != defaultRequirePQTLS {
+		writeDSNParam(&buf, &hasParam, "requirePQTLS", strconv.FormatBool(cfg.RequirePQTLS))
 	}
 
 	if len(cfg.ServerPubKey) > 0 {
@@ -756,6 +767,14 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 		case "tinyInt1IsBool":
 			var isBool bool
 			cfg.tinyInt1IsBool, isBool = readBool(value)
+			if !isBool {
+				return errors.New("invalid bool value: " + value)
+			}
+
+		// Require a post-quantum TLS key exchange
+		case "requirePQTLS":
+			var isBool bool
+			cfg.RequirePQTLS, isBool = readBool(value)
 			if !isBool {
 				return errors.New("invalid bool value: " + value)
 			}

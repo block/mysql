@@ -78,6 +78,10 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		if err = cfg.checkUnsafeCharset(); err != nil {
 			return nil, err
 		}
+		// beforeConnect may have changed TLS, or turned RequirePQTLS on.
+		if err = cfg.checkPQTLS(); err != nil {
+			return nil, err
+		}
 		cfg.encodedAttributes = encodeConnectionAttributes(cfg)
 	}
 
@@ -169,13 +173,31 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 			mc.cleanup()
 			return nil, err
 		}
-		tlsConn := tls.Client(mc.netConn, mc.cfg.TLS)
+		tlsConfig := mc.cfg.TLS
+		if mc.cfg.RequirePQTLS {
+			// A per-connection copy: mc.cfg.TLS is shared by every
+			// connection from this connector, and may be a registered config.
+			if tlsConfig, err = pqTLSConfig(tlsConfig); err != nil {
+				mc.cleanup()
+				return nil, err
+			}
+		}
+		tlsConn := tls.Client(mc.netConn, tlsConfig)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			mc.cleanup()
 			if cerr := mc.canceled.Value(); cerr != nil {
 				return nil, cerr
 			}
+			if mc.cfg.RequirePQTLS {
+				err = pqHandshakeError(err, tlsConfig.CurvePreferences)
+			}
 			return nil, err
+		}
+		if mc.cfg.RequirePQTLS {
+			if err := checkPQTLSState(tlsConn.ConnectionState()); err != nil {
+				mc.cleanup()
+				return nil, err
+			}
 		}
 		mc.netConn = tlsConn
 		tlsEstablished = true

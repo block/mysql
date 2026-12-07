@@ -19,6 +19,7 @@ import path or driver name.
 | [`Interrupter`](kill_query.go) and [`ArmInterrupt`](statement_interrupt.go) | End a statement on the server when its context ends, instead of abandoning it there. On cancel the driver closes the socket, and MySQL keeps running the statement: a DDL waiting for a metadata lock still takes effect once the lock is free. `ArmInterrupt` runs the statement on a context that does not end with the caller's and, when the caller's ends, sends `KILL QUERY` through an `Interrupter`, then waits for the statement's own reply, so an OK still means the change applied. Error 1317 means the statement was interrupted, not that nothing changed: a non-transactional table keeps rows written before the kill, and with `multiStatements` an earlier statement may have committed. An `Interrupter` keeps its own small pool, so a full application pool cannot hold the kill back, and sends `KILL QUERY` only after checking that its connection is on the statement's server: `ReadKillTarget` and the `Interrupter` compare `@@server_uuid` and `@@hostname`, read once and cached per connection, because an Aurora reader endpoint balances new connections across replicas. Both need this driver's own connection, not a wrapper. If the kill fails or the statement outlives a timeout, it falls back to closing the connection and says so in `InterruptOutcome.FellBack`. | Not yet raised upstream. |
 | [`ColumnLength()`](column_length.go) | Exposes a column's length as sent in its column definition, so a proxy forwarding column definitions can send the server's DECIMAL length instead of rebuilding it from the precision, which needs the column's signedness. Deliberately not `ColumnTypeLength`, which would change `ColumnType.Length` for every caller. | Not yet raised upstream. |
 | [Auto TLS for RDS hosts](#auto-tls-for-rds-hosts) | Automatically verifies RDS and Aurora endpoints against the embedded Amazon RDS root bundle. Explicit DSN settings take precedence. | Not yet raised upstream. Merged here as [#4](https://github.com/block/mysql/pull/4). |
+| [Require post-quantum TLS](#requirepqtls) | `requirePQTLS=true` refuses any connection whose TLS handshake does not negotiate a hybrid post-quantum key exchange (`X25519MLKEM768`), and rejects DSNs that could connect without TLS. Off by default. | Not yet raised upstream. |
 | [Driver name changed to `block-mysql`](#module-path-and-driver-name) | Allows this fork and upstream's `mysql` driver to coexist without duplicate registration. | N/A |
 | [Module path changed to `github.com/block/mysql`](#module-path-and-driver-name) | Makes the fork an explicit dependency that survives across module boundaries. | N/A |
 | [Always reject read-only connections](#read-only-connections) | Discards connections to a demoted writer after failover. Explicit read-only transactions remain exempt. | Fork policy; merged here as [#5](https://github.com/block/mysql/pull/5). |
@@ -648,6 +649,56 @@ workable, use a driver that lets you disable the behaviour for that connection.
 The trade is deliberate: the population this fork serves writes to RDS
 primaries, where the silent failure is the more expensive one.
 
+
+##### `requirePQTLS`
+
+```
+Type:           bool
+Valid Values:   true, false
+Default:        false
+```
+
+**Added in this fork.** `requirePQTLS=true` refuses to connect unless the TLS
+handshake negotiates a hybrid post-quantum key exchange, which protects the
+session keys against an attacker who records traffic now and breaks the
+classical key exchange later. Amazon Aurora MySQL 3.14 supports it; for other
+servers it depends on the TLS library the server is built with and how that is
+configured.
+
+With it on, the driver:
+
+* offers only post-quantum groups, and therefore only TLS 1.3. By default that
+  is `X25519MLKEM768`; a TLS config with its own `CurvePreferences` keeps the
+  post-quantum groups it lists (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+  `SecP384r1MLKEM1024`) and drops the rest. Each connection gets its own copy
+  of the TLS config, so a registered or shared `tls.Config` is never modified;
+* checks `tls.ConnectionState().CurveID` after the handshake and closes the
+  connection if the group is not post-quantum;
+* returns an error wrapping `mysql.ErrNoPQTLS` when the server refuses a
+  post-quantum handshake or negotiates something else. Check it with
+  `errors.Is(err, mysql.ErrNoPQTLS)`.
+
+A config that could connect without post-quantum TLS is rejected by
+`ParseDSN` and `NewConnector` (and by `Connect`, if a `BeforeConnect` hook
+produced it), rather than silently falling back:
+
+* no TLS: `tls` left out or `tls=false`. An RDS or Aurora endpoint is the
+  exception, because it [gets TLS automatically](#auto-tls-for-rds-hosts);
+* `tls=preferred` or `allowFallbackToPlaintext=true`, which allow plaintext;
+* `tls=skip-verify`, or a `tls.Config` with `InsecureSkipVerify` and neither
+  `VerifyPeerCertificate` nor `VerifyConnection`. Without server
+  authentication an active attacker could terminate TLS with a post-quantum
+  handshake of its own;
+* a `tls.Config` with `MaxVersion` below TLS 1.3, or whose `CurvePreferences`
+  lists no post-quantum group.
+
+Running with `GODEBUG=tlsmlkem=0` disables `X25519MLKEM768` in Go's TLS
+stack, so every connection with `requirePQTLS=true` then fails before the
+handshake starts with `tls: no supported elliptic curves for ECDHE`.
+
+The default is expected to become `true` in a later release; `requirePQTLS=false`
+keeps it off explicitly, and `FormatDSN` writes it whenever the value differs
+from the default.
 
 ##### `serverPubKey`
 
