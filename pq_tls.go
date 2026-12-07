@@ -9,6 +9,7 @@
 package mysql
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -120,6 +121,23 @@ func pqTLSConfig(base *tls.Config) (*tls.Config, error) {
 	return c, nil
 }
 
+// pqHandshake runs the client handshake on conn, whose config pqTLSConfig
+// produced and which offers the groups in offered, and confirms that a
+// post-quantum key exchange was negotiated. It returns an error wrapping
+// ErrNoPQTLS when either fails for a reason a post-quantum requirement
+// explains; conn is left for the caller to close.
+func pqHandshake(ctx context.Context, conn *tls.Conn, offered []tls.CurveID) error {
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return pqHandshakeError(err, offered)
+	}
+	return checkPQTLSState(conn.ConnectionState())
+}
+
+// errTLSNoCurves is the text of the error crypto/tls returns, before sending
+// anything, when none of the configured groups is enabled in this process.
+// crypto/tls creates it with errors.New, so its text is the only handle on it.
+const errTLSNoCurves = "tls: no supported elliptic curves for ECDHE"
+
 // checkPQTLSState confirms that a completed handshake negotiated a
 // post-quantum key exchange. The client offers nothing else, and crypto/tls
 // honours CurvePreferences (with GODEBUG=tlsmlkem=0 it refuses to start the
@@ -133,8 +151,14 @@ func checkPQTLSState(state tls.ConnectionState) error {
 	return fmt.Errorf("%w (negotiated %v)", ErrNoPQTLS, state.CurveID)
 }
 
-// pqHandshakeError explains a handshake the server refused while the client
-// offered only post-quantum key exchanges. A server without them answers with
+// pqHandshakeError explains a handshake that failed while the client offered
+// only post-quantum key exchanges.
+//
+// crypto/tls may have none of them enabled: GODEBUG=tlsmlkem=0 removes
+// X25519MLKEM768, and the NIST-curve hybrids need Go 1.26. It then fails
+// locally, before sending a ClientHello.
+//
+// Otherwise the server refused. A server without them answers with
 // a handshake_failure alert (no group in common) or protocol_version (no TLS
 // 1.3), which on their own name neither cause. The same alerts have other
 // causes too, such as no signature algorithm in common with the server's
@@ -142,6 +166,9 @@ func checkPQTLSState(state tls.ConnectionState) error {
 // what is certain. Other failures, such as a certificate the client rejects,
 // are returned unchanged.
 func pqHandshakeError(err error, offered []tls.CurveID) error {
+	if err.Error() == errTLSNoCurves {
+		return fmt.Errorf("%w (crypto/tls in this process has none of %v enabled; check GODEBUG=tlsmlkem and the Go version): %w", ErrNoPQTLS, offered, err)
+	}
 	var opErr *net.OpError
 	if !errors.As(err, &opErr) || opErr.Op != "remote error" || opErr.Err == nil {
 		return err

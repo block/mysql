@@ -183,21 +183,17 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 			}
 		}
 		tlsConn := tls.Client(mc.netConn, tlsConfig)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if mc.cfg.RequirePQTLS {
+			err = pqHandshake(ctx, tlsConn, tlsConfig.CurvePreferences)
+		} else {
+			err = tlsConn.HandshakeContext(ctx)
+		}
+		if err != nil {
 			mc.cleanup()
 			if cerr := mc.canceled.Value(); cerr != nil {
 				return nil, cerr
 			}
-			if mc.cfg.RequirePQTLS {
-				err = pqHandshakeError(err, tlsConfig.CurvePreferences)
-			}
 			return nil, err
-		}
-		if mc.cfg.RequirePQTLS {
-			if err := checkPQTLSState(tlsConn.ConnectionState()); err != nil {
-				mc.cleanup()
-				return nil, err
-			}
 		}
 		mc.netConn = tlsConn
 		tlsEstablished = true

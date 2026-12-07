@@ -205,13 +205,72 @@ func TestCheckPQTLSState(t *testing.T) {
 	}
 }
 
-// pqTestServer plays a MySQL server that supports TLS on conn, using
-// serverTLS for the handshake, and returns the negotiated TLS state.
+// loopbackPair returns the two ends of a loopback TCP connection, both
+// closed when the test ends. Loopback TCP rather than net.Pipe: both ends of a
+// TLS 1.3 handshake write at once (the client's compatibility
+// ChangeCipherSpec crosses the server's flight), which deadlocks on an
+// unbuffered pipe.
+func loopbackPair(ctx context.Context, ln net.Listener) (client, server net.Conn, err error) {
+	var d net.Dialer
+	if client, err = d.DialContext(ctx, "tcp", ln.Addr().String()); err != nil {
+		return nil, nil, err
+	}
+	if server, err = ln.Accept(); err != nil {
+		client.Close()
+		return nil, nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := server.SetDeadline(deadline); err != nil {
+			client.Close()
+			server.Close()
+			return nil, nil, err
+		}
+	}
+	return client, server, nil
+}
+
+func listenLoopback(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln
+}
+
+// pqTestCerts returns a server certificate for "localhost" and a pool that
+// trusts it.
+func pqTestCerts(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	certificate := authTestCertificate(t)
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return certificate, roots
+}
+
+// pqTestServer plays a MySQL server on conn and returns the TLS state it
+// reached; HandshakeComplete is false if the TLS handshake did not finish.
+// With serverTLS nil the server does not offer TLS, and succeeds only if the
+// client hangs up without sending anything.
 func pqTestServer(ctx context.Context, conn net.Conn, plugin string, serverTLS *tls.Config) (tls.ConnectionState, error) {
 	defer conn.Close()
-	caps := clientMySQL | clientProtocol41 | clientSecureConn | clientPluginAuth | clientPluginAuthLenEncClientData | clientSSL
+	caps := clientMySQL | clientProtocol41 | clientSecureConn | clientPluginAuth | clientPluginAuthLenEncClientData
+	if serverTLS != nil {
+		caps |= clientSSL
+	}
 	if _, err := conn.Write(authTestHandshake(plugin, caps)); err != nil {
 		return tls.ConnectionState{}, err
+	}
+	if serverTLS == nil {
+		if _, err := readAuthTestPacket(conn, 1); err == nil {
+			return tls.ConnectionState{}, errors.New("client sent a packet to a server without TLS")
+		}
+		return tls.ConnectionState{}, nil
 	}
 	if _, err := readAuthTestPacket(conn, 1); err != nil { // SSLRequest
 		return tls.ConnectionState{}, err
@@ -232,13 +291,7 @@ func pqTestServer(ctx context.Context, conn net.Conn, plugin string, serverTLS *
 }
 
 func TestConnectRequirePQTLS(t *testing.T) {
-	certificate := authTestCertificate(t)
-	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
+	certificate, roots := pqTestCerts(t)
 
 	const pluginName = "test_pq_tls"
 	registerTestAuthPlugin(t, pluginName, func() AuthPlugin {
@@ -250,26 +303,33 @@ func TestConnectRequirePQTLS(t *testing.T) {
 		}
 	})
 
+	classical := []tls.CurveID{tls.X25519, tls.CurveP256}
 	for _, tc := range []struct {
 		name         string
+		noServerTLS  bool
 		serverCurves []tls.CurveID // nil: crypto/tls default, which includes X25519MLKEM768
+		serverMaxTLS uint16
 		requirePQ    bool
-		wantCurve    tls.CurveID // 0: the connection must be refused
+		wantCurve    tls.CurveID // on success
+		wantErr      error       // non-nil: the connection must be refused
 	}{
 		{name: "PQ server, required", requirePQ: true, wantCurve: tls.X25519MLKEM768},
-		{name: "classical server, required", serverCurves: []tls.CurveID{tls.X25519, tls.CurveP256}, requirePQ: true},
-		{name: "classical server, not required", serverCurves: []tls.CurveID{tls.X25519, tls.CurveP256}, wantCurve: tls.X25519},
+		{name: "classical server, required", serverCurves: classical, requirePQ: true, wantErr: ErrNoPQTLS},
+		{name: "TLS 1.2 server, required", serverMaxTLS: tls.VersionTLS12, requirePQ: true, wantErr: ErrNoPQTLS},
+		{name: "server without TLS, required", noServerTLS: true, requirePQ: true, wantErr: ErrNoTLS},
+		{name: "classical server, not required", serverCurves: classical, wantCurve: tls.X25519},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			deadline, _ := ctx.Deadline()
 
-			serverTLS := &tls.Config{Certificates: []tls.Certificate{certificate}, CurvePreferences: tc.serverCurves}
-			clientTLS := &tls.Config{ServerName: "localhost", RootCAs: roots, ClientSessionCache: tls.NewLRUClientSessionCache(1)}
+			var serverTLS *tls.Config
+			if !tc.noServerTLS {
+				serverTLS = &tls.Config{Certificates: []tls.Certificate{certificate}, CurvePreferences: tc.serverCurves, MaxVersion: tc.serverMaxTLS}
+			}
 			cfg := NewConfig()
 			cfg.User, cfg.Passwd = "user", "password"
-			cfg.TLS = clientTLS
+			cfg.TLS = &tls.Config{ServerName: "localhost", RootCAs: roots, ClientSessionCache: tls.NewLRUClientSessionCache(1)}
 			cfg.RequirePQTLS = tc.requirePQ
 
 			type result struct {
@@ -277,29 +337,10 @@ func TestConnectRequirePQTLS(t *testing.T) {
 				err   error
 			}
 			servers := make(chan result, 1)
-			// Loopback TCP rather than net.Pipe: both ends of a TLS 1.3
-			// handshake write at once (the client's compatibility
-			// ChangeCipherSpec crosses the server's flight), which deadlocks on
-			// an unbuffered pipe.
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ln.Close()
+			ln := listenLoopback(t)
 			cfg.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				client, err := d.DialContext(ctx, "tcp", ln.Addr().String())
+				client, server, err := loopbackPair(ctx, ln)
 				if err != nil {
-					return nil, err
-				}
-				server, err := ln.Accept()
-				if err != nil {
-					client.Close()
-					return nil, err
-				}
-				if err := server.SetDeadline(deadline); err != nil {
-					client.Close()
-					server.Close()
 					return nil, err
 				}
 				go func() {
@@ -317,12 +358,19 @@ func TestConnectRequirePQTLS(t *testing.T) {
 			// and resumption must still pass the post-quantum check.
 			for i := range 2 {
 				conn, err := c.Connect(ctx)
-				if tc.wantCurve == 0 {
-					if !errors.Is(err, ErrNoPQTLS) {
-						t.Fatalf("Connect error = %v, want %v", err, ErrNoPQTLS)
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("Connect error = %v, want %v", err, tc.wantErr)
 					}
-					if srv := <-servers; srv.err == nil {
-						t.Fatal("server completed a handshake the client should have refused")
+					srv := <-servers
+					// Refused before the TLS handshake finished: the client
+					// offered only post-quantum groups, rather than accepting a
+					// classical handshake and rejecting it afterwards.
+					if srv.state.HandshakeComplete {
+						t.Fatalf("server completed a handshake with %v", srv.state.CurveID)
+					}
+					if tc.noServerTLS && srv.err != nil {
+						t.Fatalf("server: %v", srv.err)
 					}
 					break
 				}
@@ -351,5 +399,68 @@ func TestConnectRequirePQTLS(t *testing.T) {
 				t.Fatalf("Connect modified the connector's TLS config: curves %v, MinVersion %x", got.CurvePreferences, got.MinVersion)
 			}
 		})
+	}
+}
+
+// pqHandshakeWith runs pqHandshake from a client using clientTLS against a
+// plain TLS server using serverTLS, and returns the server's state and the
+// client's error.
+func pqHandshakeWith(t *testing.T, clientTLS, serverTLS *tls.Config) (tls.ConnectionState, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, server, err := loopbackPair(ctx, listenLoopback(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := make(chan tls.ConnectionState, 1)
+	go func() {
+		defer server.Close()
+		conn := tls.Server(server, serverTLS)
+		_ = conn.HandshakeContext(ctx)
+		states <- conn.ConnectionState()
+	}()
+	conn := tls.Client(client, clientTLS)
+	err = pqHandshake(ctx, conn, clientTLS.CurvePreferences)
+	client.Close()
+	return <-states, err
+}
+
+// TestPQHandshakeChecksNegotiatedCurve covers the post-handshake check on its
+// own: with a client config that also offers classical groups, a classical
+// server completes the handshake, and only the CurveID check refuses it.
+func TestPQHandshakeChecksNegotiatedCurve(t *testing.T) {
+	certificate, roots := pqTestCerts(t)
+	unrestricted := &tls.Config{ServerName: "localhost", RootCAs: roots}
+
+	state, err := pqHandshakeWith(t, unrestricted, &tls.Config{
+		Certificates:     []tls.Certificate{certificate},
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	})
+	if !state.HandshakeComplete || state.CurveID != tls.X25519 {
+		t.Fatalf("server state: complete %v, curve %v; want a completed X25519 handshake", state.HandshakeComplete, state.CurveID)
+	}
+	if !errors.Is(err, ErrNoPQTLS) {
+		t.Fatalf("pqHandshake error = %v, want %v", err, ErrNoPQTLS)
+	}
+
+	state, err = pqHandshakeWith(t, unrestricted, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	if err != nil || state.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("pqHandshake error = %v, negotiated %v; want success with X25519MLKEM768", err, state.CurveID)
+	}
+}
+
+// TestPQHandshakeNoCurvesEnabled covers crypto/tls refusing to start because
+// none of the offered groups is enabled in this process.
+func TestPQHandshakeNoCurvesEnabled(t *testing.T) {
+	t.Setenv("GODEBUG", "tlsmlkem=0")
+	certificate, roots := pqTestCerts(t)
+	clientTLS, err := pqTLSConfig(&tls.Config{ServerName: "localhost", RootCAs: roots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pqHandshakeWith(t, clientTLS, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	if !errors.Is(err, ErrNoPQTLS) || !strings.Contains(err.Error(), errTLSNoCurves) {
+		t.Fatalf("pqHandshake error = %v, want %v wrapping %q", err, ErrNoPQTLS, errTLSNoCurves)
 	}
 }

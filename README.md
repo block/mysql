@@ -695,9 +695,14 @@ produced it), rather than silently falling back:
 * a `tls.Config` with `MaxVersion` below TLS 1.3, or whose `CurvePreferences`
   lists no post-quantum group.
 
-Running with `GODEBUG=tlsmlkem=0` disables `X25519MLKEM768` in Go's TLS
-stack, so every connection with `requirePQTLS=true` then fails before the
-handshake starts with `tls: no supported elliptic curves for ECDHE`.
+If Go's TLS stack has none of the offered groups enabled, every connection
+fails before the handshake starts, with an error that wraps both
+`mysql.ErrNoPQTLS` and crypto/tls's `tls: no supported elliptic curves for
+ECDHE`. Two ways to get there: running with `GODEBUG=tlsmlkem=0`, which
+disables `X25519MLKEM768`, or listing only `SecP256r1MLKEM768` /
+`SecP384r1MLKEM1024` in `CurvePreferences` on Go 1.25, where crypto/tls does
+not yet implement them (they arrived in Go 1.26). The config check cannot see
+either, so the error comes at connect time.
 
 The default is expected to become `true` in a later release; `requirePQTLS=false`
 keeps it off explicitly, and `FormatDSN` writes it whenever the value differs
