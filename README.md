@@ -676,7 +676,10 @@ With it on, the driver:
   connection if the group is not post-quantum;
 * returns an error wrapping `mysql.ErrNoPQTLS` when the server refuses a
   post-quantum handshake or negotiates something else. Check it with
-  `errors.Is(err, mysql.ErrNoPQTLS)`.
+  `errors.Is(err, mysql.ErrNoPQTLS)`. A refusal most likely means the server
+  lacks post-quantum key exchange, but the TLS alert it sends
+  (`handshake_failure`) has other causes too, so the message says "may".
+  The underlying TLS error is wrapped as well.
 
 A config that could connect without post-quantum TLS is rejected by
 `ParseDSN` and `NewConnector` (and by `Connect`, if a `BeforeConnect` hook

@@ -136,8 +136,11 @@ func checkPQTLSState(state tls.ConnectionState) error {
 // pqHandshakeError explains a handshake the server refused while the client
 // offered only post-quantum key exchanges. A server without them answers with
 // a handshake_failure alert (no group in common) or protocol_version (no TLS
-// 1.3), which on their own name neither cause. Other failures, such as a
-// certificate the client rejects, are returned unchanged.
+// 1.3), which on their own name neither cause. The same alerts have other
+// causes too, such as no signature algorithm in common with the server's
+// certificate, so the message says what was offered and what is likely, not
+// what is certain. Other failures, such as a certificate the client rejects,
+// are returned unchanged.
 func pqHandshakeError(err error, offered []tls.CurveID) error {
 	var opErr *net.OpError
 	if !errors.As(err, &opErr) || opErr.Op != "remote error" || opErr.Err == nil {
@@ -149,7 +152,7 @@ func pqHandshakeError(err error, offered []tls.CurveID) error {
 	case tls.AlertError(40).Error(), // handshake_failure
 		tls.AlertError(70).Error(), // protocol_version
 		tls.AlertError(71).Error(): // insufficient_security
-		return fmt.Errorf("%w (server refused a TLS 1.3 handshake offering only %v): %w", ErrNoPQTLS, offered, err)
+		return fmt.Errorf("%w (server refused a TLS 1.3 handshake offering only %v; it may not support post-quantum key exchange): %w", ErrNoPQTLS, offered, err)
 	}
 	return err
 }
