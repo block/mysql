@@ -450,8 +450,11 @@ func TestPQHandshakeChecksNegotiatedCurve(t *testing.T) {
 	}
 }
 
-// TestPQHandshakeNoCurvesEnabled covers crypto/tls refusing to start because
-// none of the offered groups is enabled in this process.
+// TestPQHandshakeNoCurvesEnabled covers GODEBUG=tlsmlkem=0. On Go 1.25 and
+// 1.26 it removes X25519MLKEM768 even from an explicit CurvePreferences, and
+// crypto/tls refuses to start the handshake; that error must wrap ErrNoPQTLS.
+// Go 1.27 honours the explicit list, and the handshake then succeeds with
+// X25519MLKEM768. Either way no classical connection results.
 func TestPQHandshakeNoCurvesEnabled(t *testing.T) {
 	t.Setenv("GODEBUG", "tlsmlkem=0")
 	certificate, roots := pqTestCerts(t)
@@ -459,7 +462,17 @@ func TestPQHandshakeNoCurvesEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = pqHandshakeWith(t, clientTLS, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	state, err := pqHandshakeWith(t, clientTLS, &tls.Config{
+		Certificates:     []tls.Certificate{certificate},
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
+	})
+	if err == nil {
+		if state.CurveID != tls.X25519MLKEM768 {
+			t.Fatalf("pqHandshake succeeded with %v", state.CurveID)
+		}
+		t.Log("this Go version keeps an explicitly configured X25519MLKEM768 under GODEBUG=tlsmlkem=0")
+		return
+	}
 	if !errors.Is(err, ErrNoPQTLS) || !strings.Contains(err.Error(), errTLSNoCurves) {
 		t.Fatalf("pqHandshake error = %v, want %v wrapping %q", err, ErrNoPQTLS, errTLSNoCurves)
 	}

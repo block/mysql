@@ -698,8 +698,10 @@ produced it), rather than silently falling back:
 If Go's TLS stack has none of the offered groups enabled, every connection
 fails before the handshake starts, with an error that wraps both
 `mysql.ErrNoPQTLS` and crypto/tls's `tls: no supported elliptic curves for
-ECDHE`. Two ways to get there: running with `GODEBUG=tlsmlkem=0`, which
-disables `X25519MLKEM768`, or listing only `SecP256r1MLKEM768` /
+ECDHE`. Two ways to get there: running Go 1.25 or 1.26 with
+`GODEBUG=tlsmlkem=0`, which there disables `X25519MLKEM768` even when it is
+listed explicitly (Go 1.27 keeps an explicitly listed group, so the setting
+does not affect this driver there), or listing only `SecP256r1MLKEM768` /
 `SecP384r1MLKEM1024` in `CurvePreferences` on Go 1.25, where crypto/tls does
 not yet implement them (they arrived in Go 1.26). The config check cannot see
 either, so the error comes at connect time.

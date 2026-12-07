@@ -140,8 +140,9 @@ const errTLSNoCurves = "tls: no supported elliptic curves for ECDHE"
 
 // checkPQTLSState confirms that a completed handshake negotiated a
 // post-quantum key exchange. The client offers nothing else, and crypto/tls
-// honours CurvePreferences (with GODEBUG=tlsmlkem=0 it refuses to start the
-// handshake at all), so this is not expected to fire. It is here so the
+// honours CurvePreferences (where GODEBUG=tlsmlkem=0 removes a listed group,
+// as on Go 1.25 and 1.26, it refuses to start the handshake at all), so this
+// is not expected to fire. It is here so the
 // requirement does not rest on that: it holds whatever groups the handshake
 // ended up offering.
 func checkPQTLSState(state tls.ConnectionState) error {
@@ -154,8 +155,9 @@ func checkPQTLSState(state tls.ConnectionState) error {
 // pqHandshakeError explains a handshake that failed while the client offered
 // only post-quantum key exchanges.
 //
-// crypto/tls may have none of them enabled: GODEBUG=tlsmlkem=0 removes
-// X25519MLKEM768, and the NIST-curve hybrids need Go 1.26. It then fails
+// crypto/tls may have none of them enabled: on Go 1.25 and 1.26
+// GODEBUG=tlsmlkem=0 removes X25519MLKEM768 even when listed, and the
+// NIST-curve hybrids need Go 1.26. It then fails
 // locally, before sending a ClientHello.
 //
 // Otherwise the server refused. A server without them answers with
