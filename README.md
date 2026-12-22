@@ -621,16 +621,19 @@ on it fails for as long as the pool keeps it — until the process restarts.
 Nothing in the DSN or in the error says the connection is the problem, and a
 deployment that forgot the option does not find out until a failover.
 
-One exception: a read-only transaction is exempt from ERROR 1792. That is a
-transaction opened with `sql.TxOptions{ReadOnly: true}`, or any transaction
-the server reports as read-only in its status flags
-(`SERVER_STATUS_IN_TRANS_READONLY`) — for example one opened by sending `START
-TRANSACTION READ ONLY` as a query. There the read-only error is the answer the
-caller asked for, and `database/sql` does not retry inside a transaction
-anyway, so rejecting would replace a usable `*MySQLError` with a dead
-transaction. ERRORs 1290 and 1836 are still rejected inside a server-reported
-read-only transaction: they come from the server's `read_only` options, which
-mark a demoted writer whatever the transaction is.
+Read-only transactions are the exception. There the read-only error is the
+answer the caller asked for, and `database/sql` does not retry inside a
+transaction anyway, so rejecting would replace a usable `*MySQLError` with a
+dead transaction. Two kinds are exempt, to different extents:
+
+* A transaction opened with `sql.TxOptions{ReadOnly: true}` is exempt from all
+  three errors.
+* Any other transaction the server reports as read-only in its status flags
+  (`SERVER_STATUS_IN_TRANS_READONLY`) — for example one opened by sending
+  `START TRANSACTION READ ONLY` as a query — is exempt from ERROR 1792 only.
+  ERRORs 1290 and 1836 are still rejected there: they come from the server's
+  `read_only` options, which mark a demoted writer whatever the transaction
+  is.
 
 Two consequences worth knowing:
 
