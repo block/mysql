@@ -23,7 +23,7 @@ import path or driver name.
 | [Require post-quantum TLS](#requirepqtls) | `requirePQTLS=true` refuses any connection whose TLS handshake does not negotiate a hybrid post-quantum key exchange (`X25519MLKEM768`), and rejects DSNs that could connect without TLS. Off by default. | Not yet raised upstream. |
 | [Driver name changed to `block-mysql`](#module-path-and-driver-name) | Allows this fork and upstream's `mysql` driver to coexist without duplicate registration. | N/A |
 | [Module path changed to `github.com/block/mysql`](#module-path-and-driver-name) | Makes the fork an explicit dependency that survives across module boundaries. | N/A |
-| [Always reject read-only connections](#read-only-connections) | Discards connections to a demoted writer after failover. Explicit read-only transactions remain exempt. | Fork policy; merged here as [#5](https://github.com/block/mysql/pull/5). |
+| [Always reject read-only connections](#read-only-connections) | Discards connections to a demoted writer after failover. Read-only transactions remain exempt, whether opened with `TxOptions.ReadOnly` or as a query. | Fork policy; merged here as [#5](https://github.com/block/mysql/pull/5). |
 | [Test platforms reduced to a smaller set](#supported-platforms) | Tests Linux with MySQL 8.0, 8.4, and 9.7, plus the two previous Go releases against the newest MySQL. Other upstream platforms are untested here. | N/A |
 
 The first two are reached through `(*sql.Conn).Raw` and a structural interface
@@ -146,7 +146,7 @@ Edits to upstream files are confined to four things: the module path and
 driver name (`go.mod`, `driver.go`, plus doc comments and test call sites that
 spell either one out), the CI matrix (see [Supported platforms](#supported-platforms)), a one-line call in
 `Config.normalize` that hands off to `rds.go`, and the read-only rejection (one
-condition in `packets.go`, the parameter in `dsn.go`, and the
+condition and its status-flag exemption in `packets.go`, the parameter in `dsn.go`, and the
 read-only-transaction flag in `connection.go`/`transaction.go`). The
 capabilities above live in files upstream does not have, which is what keeps
 merges near-mechanical.
@@ -621,16 +621,24 @@ on it fails for as long as the pool keeps it — until the process restarts.
 Nothing in the DSN or in the error says the connection is the problem, and a
 deployment that forgot the option does not find out until a failover.
 
-One exception: a transaction opened with `sql.TxOptions{ReadOnly: true}` is
-exempt. There the read-only error is the answer the caller asked for, and
-`database/sql` does not retry inside a transaction anyway, so rejecting would
-replace a usable `*MySQLError` with a dead transaction.
+One exception: a read-only transaction is exempt from ERROR 1792. That is a
+transaction opened with `sql.TxOptions{ReadOnly: true}`, or any transaction
+the server reports as read-only in its status flags
+(`SERVER_STATUS_IN_TRANS_READONLY`) — for example one opened by sending `START
+TRANSACTION READ ONLY` as a query. There the read-only error is the answer the
+caller asked for, and `database/sql` does not retry inside a transaction
+anyway, so rejecting would replace a usable `*MySQLError` with a dead
+transaction. ERRORs 1290 and 1836 are still rejected inside a server-reported
+read-only transaction: they come from the server's `read_only` options, which
+mark a demoted writer whatever the transaction is.
 
 Two consequences worth knowing:
 
 * A session made read-only by the application's own `SET SESSION TRANSACTION
-  READ ONLY` is *not* exempt — nothing distinguishes it from a demoted writer.
-  Writes on such a session are retried on a new connection instead of failing.
+  READ ONLY` is *not* exempt outside a transaction — nothing distinguishes it
+  from a demoted writer. Autocommit writes on such a session are retried on a
+  new connection instead of failing. Inside a transaction on it, the server
+  reports the transaction read-only, so a write there fails with ERROR 1792.
   Use privileges, or the `ReadOnly` transaction option, to express that intent.
 * ERROR 1290 is also raised for conditions unrelated to failover — the ones you
   are likely to meet are `secure_file_priv` (a `SELECT … INTO OUTFILE` or `LOAD

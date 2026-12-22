@@ -594,6 +594,21 @@ func (mc *okHandler) readResultSetHeaderPacket() (int, bool, error) {
 	return int(num), true, nil
 }
 
+// refusedByReadOnlyTx reports whether errno is the server refusing a write
+// because the transaction in progress is read-only: 1792
+// (ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION) while the last status the server
+// sent has SERVER_STATUS_IN_TRANS_READONLY. That covers a transaction opened
+// with a START TRANSACTION READ ONLY the caller sent as a query, which
+// inReadOnlyTx cannot see. The server sets the flag on the OK packet of the
+// statement that opens the transaction and clears it when the transaction
+// ends, and an error packet carries no status, so mc.status still holds the
+// flag when a write in the transaction fails. Only 1792: 1290 and 1836 come
+// from the server's read_only options, which say the server is a demoted
+// writer whatever the transaction is.
+func (mc *mysqlConn) refusedByReadOnlyTx(errno uint16) bool {
+	return errno == 1792 && mc.status&statusInTransReadonly != 0
+}
+
 // Error Packet
 // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_basic_err_packet.html
 func (mc *mysqlConn) handleErrorPacket(data []byte) error {
@@ -606,7 +621,7 @@ func (mc *mysqlConn) handleErrorPacket(data []byte) error {
 	// 1792: ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
 	// 1290: ER_OPTION_PREVENTS_STATEMENT (returned by Aurora during failover)
 	// 1836: ER_READ_ONLY_MODE
-	if (errno == 1792 || errno == 1290 || errno == 1836) && !mc.inReadOnlyTx {
+	if (errno == 1792 || errno == 1290 || errno == 1836) && !mc.inReadOnlyTx && !mc.refusedByReadOnlyTx(errno) {
 		// Oops; we are connected to a read-only connection, and won't be able
 		// to issue any write statements. We throw away this connection hoping
 		// the next one would have write permission. This is specifically for a
@@ -622,13 +637,14 @@ func (mc *mysqlConn) handleErrorPacket(data []byte) error {
 		// omission, so it is not a mistake a deployment discovers except
 		// during a failover. See dsn.go for what happens to the option.
 		//
-		// The one exception is a transaction the caller opened with
-		// driver.TxOptions.ReadOnly: there the read-only error is the answer
-		// they asked for, and database/sql does not retry inside a
+		// The one exception is a read-only transaction: one the caller opened
+		// with driver.TxOptions.ReadOnly, or one the server reports
+		// (refusedByReadOnlyTx). There the read-only error is the answer the
+		// caller asked for, and database/sql does not retry inside a
 		// transaction anyway, so rejecting would replace a usable
-		// *MySQLError with a dead transaction. A session made read-only by
-		// the application's own SET is not exempt — nothing distinguishes it
-		// from a demoted writer.
+		// *MySQLError with a dead transaction. A statement outside a
+		// transaction on a session made read-only by the application's own
+		// SET is not exempt — nothing distinguishes it from a demoted writer.
 		//
 		// Log before discarding it. On the failover this is written for the
 		// caller never sees anything — database/sql retries onto a healthy
