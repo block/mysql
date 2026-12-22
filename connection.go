@@ -44,10 +44,13 @@ type mysqlConn struct {
 	compress         bool
 
 	// inReadOnlyTx is set while a transaction the caller explicitly opened
-	// with driver.TxOptions.ReadOnly is in flight. Fork addition: it is the
-	// one case where a read-only error is the answer the caller asked for
-	// rather than a sign of a demoted writer, so handleErrorPacket must not
-	// turn it into ErrBadConn. See packets.go.
+	// with driver.TxOptions.ReadOnly is in flight. Fork addition: a read-only
+	// error inside it is the answer the caller asked for rather than a sign
+	// of a demoted writer, so handleErrorPacket must not turn it into
+	// ErrBadConn. It tracks only the transaction the driver opened itself; a
+	// read-only transaction the caller opened as a query is recognized from
+	// the server's status flags instead (see refusedByReadOnlyTx in
+	// packets.go).
 	inReadOnlyTx bool
 
 	// for context support (Go 1.8+)
